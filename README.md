@@ -2,7 +2,7 @@
 
 HERMES helps people create French *Facile à lire et à comprendre* (FALC) drafts. Its objective is to make information easier to understand while preserving the source facts. A local language model drafts simpler French using explicit FALC guidance and validated examples. Automated checks surface potential issues, and a person can review or correct the draft.
 
-## Professor-approved architecture
+## Architecture
 
 ```mermaid
 flowchart TD
