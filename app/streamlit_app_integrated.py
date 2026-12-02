@@ -2,10 +2,14 @@
 import json
 import urllib.request
 import urllib.error
+from datetime import datetime, timezone
+from difflib import unified_diff
+from uuid import uuid4
 
 import streamlit as st
 import spacy
 
+from pipeline.sentence_walkthrough import generation_context, prepare_source, save_review
 from validators.falc_checker import check_text, load_rulebook
 from validators.meaning_validator import validate_meaning
 
@@ -47,6 +51,7 @@ session_defaults = {
     "meaning_report": None,
     "original_report": None,
     "simplified_report": None,
+    "walkthrough": None,
 }
 
 for key, default in session_defaults.items():
@@ -64,7 +69,14 @@ def load_nlp():
 # LLM generation
 # ---------------------------------------------------------------------
 
-def simplify_text(text, model):
+@st.cache_resource
+def retrieval_collection():
+    from rag.rag_retriever import open_vector_database
+
+    return open_vector_database()
+
+
+def simplify_text(text, model, guidance, examples):
     """Generate a FALC-oriented rewrite with a local Ollama model."""
 
     prompt = f"""You are an expert French FALC
@@ -123,6 +135,11 @@ Simplify the sentence structure and vocabulary while preserving meaning.
 
 Return ONLY the rewritten French text.
 Do not include explanations, introductions or comments.
+
+RETRIEVED HELP:
+Apply the rule guidance where relevant. Use examples only as writing patterns.
+Use the source text as the sole source of facts.
+{generation_context(guidance, examples)}
 
 SOURCE TEXT:
 {text}
@@ -387,7 +404,7 @@ def show_items(title, items):
 
 
 def display_meaning_report(report):
-    st.subheader("3. Meaning-preservation review")
+    st.subheader("Meaning-preservation report")
 
     protected = report["protected_elements"]
     semantic = report["semantic_review"]
@@ -596,8 +613,8 @@ with st.sidebar:
 
     st.write("**Current pipeline**")
     st.write(
-        "LLM generation → CPM1 validation/repair → "
-        "Meaning review → FALC checker"
+        "Source diagnosis → Retrieved help → LLM generation → "
+        "CPM1 validation/repair → Meaning review → Human review"
     )
     st.write("Phase 1 automatic FALC rules only")
 
@@ -633,9 +650,10 @@ with col_clear:
             "meaning_report",
             "original_report",
             "simplified_report",
+            "walkthrough",
         ):
             st.session_state[key] = (
-                None if key.endswith("report") else ""
+                session_defaults[key]
             )
 
         st.rerun()
@@ -651,14 +669,32 @@ if run_button:
             with st.spinner("Loading French NLP model..."):
                 nlp = load_nlp()
 
-            # 1. Generate initial draft.
+            source, original_report, guidance = prepare_source(
+                original_text, nlp, st.session_state.book, st.session_state.rules
+            )
+            if not original_report["sentences"]:
+                raise ValueError("Enter at least one sentence with two or more words.")
+
+            examples = []
+            retrieval_error = None
+            with st.spinner("Retrieving validated FALC examples..."):
+                try:
+                    from rag.rag_retriever import retrieve_examples
+
+                    examples = retrieve_examples(source, retrieval_collection())
+                except Exception as error:
+                    retrieval_error = str(error)
+
             with st.spinner(
                 f"Generating a FALC-oriented draft with {generation_model}..."
             ):
                 generated = simplify_text(
-                    original_text,
+                    source,
                     generation_model,
+                    guidance,
+                    examples,
                 )
+                first_draft = generated
 
             # 2. Validate CPM1 and attempt one repair if needed.
             with st.spinner(
@@ -670,7 +706,7 @@ if run_button:
                     repair_attempted,
                     repair_error,
                 ) = repair_cpm1(
-                    original_text=original_text,
+                    original_text=source,
                     generated_text=generated,
                     model=generation_model,
                     nlp=nlp,
@@ -678,59 +714,33 @@ if run_button:
                     rules=st.session_state.rules,
                 )
 
-            if repair_attempted:
-
-                if repair_error:
-                    st.warning(
-                        "A repair was attempted, but the repair request failed. "
-                        "The original generated draft has been retained."
-                    )
-                    st.caption(repair_error)
-
-                elif "CPM1" in simplified_report.get("rules_failed", []):
-                    st.warning(
-                        "One repair was attempted, but the draft still "
-                        "violates CPM1. Human correction is needed."
-                    )
-
-                else:
-                    st.success(
-                        "One repair was completed and the draft now passes CPM1."
-                    )
-
-            else:
-                st.success(
-                    "The generated draft passed CPM1. No repair was needed."
-                )
-
             # 3. Review meaning of the final draft.
             with st.spinner("Checking meaning preservation..."):
                 meaning_report = validate_meaning(
-                    original_text=original_text,
+                    original_text=source,
                     simplified_text=generated,
                     nlp=nlp,
                     model=reviewer_model,
                     ollama_url=OLLAMA_URL,
                 )
 
-            # 4. Evaluate original text.
-            # The final generated report is already available.
-            with st.spinner("Running the automatic FALC checker..."):
-                original_report = check_text(
-                    original_text,
-                    nlp,
-                    st.session_state.book,
-                    st.session_state.rules,
-                )
-
-            # 5. Save results.
+            st.session_state.walkthrough = {
+                "id": uuid4().hex,
+                "source": source,
+                "guidance": guidance,
+                "examples": examples,
+                "retrieval_error": retrieval_error,
+                "first_draft": first_draft,
+                "repair_attempted": repair_attempted,
+                "repair_error": repair_error,
+                "generation_model": generation_model,
+                "reviewer_model": reviewer_model,
+            }
             st.session_state.simplified = generated
             st.session_state.last_original = original_text
             st.session_state.meaning_report = meaning_report
             st.session_state.original_report = original_report
             st.session_state.simplified_report = simplified_report
-
-            st.success("Generation and evaluation completed.")
 
         except urllib.error.URLError as error:
             st.error(
@@ -749,62 +759,139 @@ if run_button:
 # ---------------------------------------------------------------------
 
 if st.session_state.simplified:
+    trace = st.session_state.walkthrough
+    original = st.session_state.last_original
+    draft = st.session_state.simplified
+    meaning = st.session_state.meaning_report
 
-    st.subheader("2. Compare the texts")
+    st.subheader("2. Review the draft")
+    st.caption("Review the draft before using it. Findings refer to the generated version.")
 
-    left, right = st.columns(2)
+    if meaning:
+        protected = meaning["protected_elements"]
+        decision_change = protected.get("decision_change")
+        warnings = [
+            warning for warning in protected["warnings"]
+            if not decision_change or warning != decision_change["warning"]
+        ]
+        semantic = meaning["semantic_review"]
+        if not semantic.get("available"):
+            warnings.append("The model's meaning review is unavailable. Check the source and draft.")
+        elif (
+            semantic.get("overall") != "preserved"
+            or semantic.get("missing_information")
+            or semantic.get("unsupported_additions")
+        ):
+            warnings.append("The model flagged a possible meaning issue. Open the walkthrough for details.")
+        if warnings:
+            st.warning("\n".join(f"- {warning}" for warning in warnings))
 
-    with left:
-        st.markdown("**Original text**")
+    if trace:
+        left, right = st.columns(2)
+        with left:
+            st.text_area("Original text", value=original, height=220, disabled=True)
+        with right:
+            reviewed_text = st.text_area(
+                "FALC draft", value=draft, height=220, key=f"draft-{trace['id']}"
+            )
+            if meaning and decision_change:
+                st.warning(
+                    "Check whether the action happened. The source says it was decided. "
+                    "The generated draft says it happened."
+                )
+                st.text(f"Source · {decision_change['source_phrase']}")
+                st.text(f"Draft · {decision_change['draft_phrase']}")
 
-        st.text_area(
-            "Original",
-            value=st.session_state.last_original,
-            height=220,
-            disabled=True,
-            label_visibility="collapsed",
+        categories = st.multiselect(
+            "Correction categories (for edited drafts)",
+            ["Vocabulary", "Length", "Syntax", "Meaning", "Other"],
+            key=f"categories-{trace['id']}",
         )
+        if st.button("Save review", type="primary"):
+            reviewed_text = reviewed_text.strip()
+            edited = reviewed_text != draft
+            if not reviewed_text:
+                st.error("Enter the reviewed text before saving.")
+            elif edited and not categories:
+                st.error("Select a category for the correction.")
+            else:
+                try:
+                    path = save_review({
+                        "run_id": trace["id"],
+                        "saved_at": datetime.now(timezone.utc).isoformat(),
+                        "source": original,
+                        "draft": draft,
+                        "reviewed_text": reviewed_text,
+                        "decision": "corrected" if edited else "accepted",
+                        "categories": categories if edited else [],
+                        "generation_model": trace["generation_model"],
+                        "reviewer_model": trace["reviewer_model"],
+                        "retrieved_example_ids": [
+                            item["pair_uid"] for item in trace["examples"]
+                        ],
+                    })
+                except OSError as error:
+                    st.error(f"Could not save the review. {error}")
+                else:
+                    st.success("Correction saved." if edited else "Draft accepted and saved.")
+                    st.caption(str(path))
 
-    with right:
-        st.markdown(
-            f"**FALC-oriented draft ({st.session_state.generation_model})**"
-        )
+    if trace and st.checkbox("Show how it was simplified"):
+        with st.expander("1. Clean and split the source"):
+            st.text(trace["source"])
+            for sentence in st.session_state.original_report["sentences"]:
+                st.text(f"{sentence['sentence_id']} · {sentence['text']}")
 
-        st.text_area(
-            "Generated text",
-            value=st.session_state.simplified,
-            height=220,
-            disabled=True,
-            label_visibility="collapsed",
-        )
+        with st.expander("2. Inspect spaCy analysis and diagnosis"):
+            for sentence in st.session_state.original_report["sentences"]:
+                st.text(sentence["text"])
+                st.json(sentence["spacy_analysis"])
+                if sentence["failures"]:
+                    st.json(sentence["failures"])
+                else:
+                    st.write("No sentence-level findings.")
+            if st.session_state.original_report["document_level"]:
+                st.json(st.session_state.original_report["document_level"])
 
-    if st.session_state.meaning_report:
-        display_meaning_report(st.session_state.meaning_report)
+        with st.expander("3. Inspect the help passed to generation"):
+            if trace["retrieval_error"]:
+                st.warning("Example retrieval failed. Generation continued with rule guidance.")
+                st.text(trace["retrieval_error"])
+            elif not trace["examples"]:
+                st.write("The index returned no examples.")
+            st.json(generation_context(trace["guidance"], trace["examples"]))
 
-    st.subheader("4. Automatic FALC rule evaluation")
+        with st.expander("4. Read the first draft"):
+            st.text(trace["first_draft"])
 
-    original_result, generated_result = st.columns(2)
+        with st.expander("5. Inspect verification and changes"):
+            if trace["repair_attempted"]:
+                st.write("CPM1 triggered one repair attempt.")
+                if trace["repair_error"]:
+                    st.warning(trace["repair_error"])
+                st.text(st.session_state.simplified)
+            else:
+                st.write("The first draft passed CPM1.")
+            st.write("Final automatic findings", st.session_state.simplified_report["rules_failed"])
+            changes = "\n".join(unified_diff(
+                trace["first_draft"].splitlines(),
+                st.session_state.simplified.splitlines(),
+                fromfile="First draft",
+                tofile="Final draft",
+                lineterm="",
+            ))
+            if changes:
+                st.code(changes, language="diff")
 
-    with original_result:
-        display_falc_report(
-            st.session_state.original_report,
-            "Original text",
-        )
+        if meaning:
+            display_meaning_report(meaning)
 
-    with generated_result:
-        display_falc_report(
-            st.session_state.simplified_report,
-            "Generated text",
-        )
-
-    st.info(
-        "This prototype creates a FALC-oriented draft. Automated checks "
-        "cannot certify FALC compliance, guarantee meaning preservation "
-        "or measure reader comprehension. Human validation remains necessary."
-    )
+        st.subheader("Automatic FALC rule evaluation")
+        original_result, generated_result = st.columns(2)
+        with original_result:
+            display_falc_report(st.session_state.original_report, "Original text")
+        with generated_result:
+            display_falc_report(st.session_state.simplified_report, "Generated draft")
 
 else:
-    st.caption(
-        "Enter a French paragraph and select "
-        "“Generate FALC draft and evaluate” to begin."
-    )
+    st.caption("Enter French text and select “Generate FALC draft and evaluate” to begin.")

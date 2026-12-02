@@ -74,9 +74,8 @@ CONTENT_ANCHORS = {
         "personne âgée", "personnes âgées", "senior", "seniors"
     },
     "personalized_support": {
-        "personnalisé", "personnalisée",
-        "personnalisés", "personnalisées",
-        "adapté", "adaptée", "adaptés", "adaptées",
+    "personnalisé", "personnalisée",
+    "personnalisés", "personnalisées",
     },
     "support": {
         "accompagnement", "assistance", "aide", "aider"
@@ -291,6 +290,48 @@ def _check_actor_change(
     return []
 
 
+
+def _find_decision_to_action(
+    original_text: str,
+    simplified_text: str,
+) -> dict[str, str] | None:
+    """
+    Detect when a decision to implement something
+    is rewritten as an already completed action.
+
+    This is a narrow heuristic.
+    """
+    municipal_actors = (
+        r"(?:la municipalité|la mairie|la commune|la ville)"
+    )
+
+    original_decision = re.search(
+        rf"\b{municipal_actors}\s+a\s+décidé\s+de\s+"
+        r"(?:mettre\s+en\s+place|créer|installer|lancer)\b",
+        original_text,
+        re.IGNORECASE,
+    )
+
+    simplified_completed_action = re.search(
+        rf"\b{municipal_actors}\s+a\s+"
+        r"(?:mis\s+en\s+place|créé|installé|lancé)\b",
+        simplified_text,
+        re.IGNORECASE,
+    )
+
+    if original_decision and simplified_completed_action:
+        return {
+            "source_phrase": original_decision.group(),
+            "draft_phrase": simplified_completed_action.group(),
+            "warning": (
+                "A decision to implement something may have been "
+                "changed into an already completed action."
+            ),
+        }
+
+    return None
+
+
 def check_protected_elements(
     original_text: str,
     simplified_text: str,
@@ -339,6 +380,8 @@ def check_protected_elements(
         original_text, simplified_text
     )
 
+    decision_change = _find_decision_to_action(original_text, simplified_text)
+
     repetition_check = _check_repetition(simplified_text)
 
     actor_warnings = _check_actor_change(
@@ -377,6 +420,8 @@ def check_protected_elements(
     warnings.extend(anchor_check["warnings"])
     warnings.extend(repetition_check["warnings"])
     warnings.extend(actor_warnings)
+    if decision_change:
+        warnings.append(decision_change["warning"])
 
     if meta_commentary:
         warnings.append(
@@ -395,6 +440,7 @@ def check_protected_elements(
         "simplified_negation_marker_count": len(simplified_negations),
         "content_anchor_check": anchor_check,
         "actor_change_warnings": actor_warnings,
+        "decision_change": decision_change,
         "repetition_check": repetition_check,
         "potential_meta_commentary_patterns": meta_commentary,
         "warnings": warnings,

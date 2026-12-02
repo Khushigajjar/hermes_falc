@@ -107,7 +107,16 @@ def create_vector_database():
     return collection
 
 
+def open_vector_database():
+    """Open the prepared index without rebuilding it on a user request."""
+    client = chromadb.PersistentClient(path=str(CHROMA_PATH))
+    return client.get_collection(name=COLLECTION_NAME)
+
+
 def retrieve_examples(query, collection, top_k=TOP_K):
+    result_count = min(top_k, collection.count())
+    if result_count <= 0:
+        return []
 
     # Embed the input query.
     query_embedding = model.encode(
@@ -117,7 +126,7 @@ def retrieve_examples(query, collection, top_k=TOP_K):
 
     results = collection.query(
         query_embeddings=query_embedding.tolist(),
-        n_results=min(top_k, collection.count()),
+        n_results=result_count,
         include=["documents", "metadatas", "distances"]
     )
 
